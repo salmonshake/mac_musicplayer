@@ -11,6 +11,10 @@
   window no longer wake up while nothing happens (the engine woke 200 times a
   second, the window twice a second).
 - The Up Next panel scrolls, and builds only the rows on screen.
+- Dependencies updated: eframe / egui_extras 0.38, rusqlite 0.44 (bundled
+  SQLite security fix), lofty 0.26, notify 9, walkdir 3, rfd 0.18,
+  souvlaki 0.9, rtrb 0.4.1 and url 2.5.9; `cargo audit` reports no
+  vulnerabilities.
 - Hardening: tracks with impossible stream formats are skipped, cover
   pictures are decoded with size and memory limits, the audio device's stream
   configuration is read within the bytes the driver returned, and a device
