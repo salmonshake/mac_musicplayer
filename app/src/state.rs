@@ -4,15 +4,25 @@ use crate::media::MediaAction;
 use eframe::egui;
 use maplay_core::library::{
     AlbumRow, Library, LibraryWatcher, ScanEvent, ScanHandle, TrackFilter, TrackRow,
-    scan_all_in_background,
 };
 use maplay_core::paths;
 use maplay_core::player::{PlayState, Player, PlayerStatus};
 use maplay_core::playlist::{PlaylistError, PlaylistStore};
 use maplay_core::settings::{Settings, ThemeMode};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+
+/// Search debounce delay.
+const SEARCH_DELAY: Duration = Duration::from_millis(200);
+
+/// Returns the remaining delay before a search change becomes due, or `None`
+/// once [`SEARCH_DELAY`] has elapsed.
+fn search_wait(elapsed: Duration) -> Option<Duration> {
+    let remaining = SEARCH_DELAY.saturating_sub(elapsed);
+    (!remaining.is_zero()).then_some(remaining)
+}
 
 /// egui theme preference for a saved theme mode.
 pub fn theme_pref(m: ThemeMode) -> egui::ThemePreference {
@@ -68,6 +78,22 @@ fn load_into<T, E: std::fmt::Display>(
     }
 }
 
+/// Stores `result` in `dst` as a shared slice; on error clears `dst` and
+/// reports it on the status line.
+fn load_into_arc<T, E: std::fmt::Display>(
+    status: &mut String,
+    dst: &mut Arc<[T]>,
+    result: Result<Vec<T>, E>,
+) {
+    match result {
+        Ok(v) => *dst = Arc::from(v),
+        Err(e) => {
+            *status = format!("Load error: {e}");
+            *dst = Arc::from([]);
+        }
+    }
+}
+
 /// Sidebar navigation target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Nav {
@@ -101,7 +127,7 @@ pub struct AppState {
     pub search: String,
     search_changed_at: Option<Instant>,
     /// Tracks for the current view.
-    pub tracks: Vec<TrackRow>,
+    pub tracks: Arc<[TrackRow]>,
     /// Albums for the album grid.
     pub albums: Vec<AlbumRow>,
     /// (artist, track count).
@@ -121,7 +147,7 @@ pub struct AppState {
     /// Latest player status, refreshed every frame in `poll`.
     pub now: PlayerStatus,
     /// Tracks as they were when queued; `now.current_item` indexes this.
-    pub queue_items: Vec<TrackRow>,
+    pub queue_items: Arc<[TrackRow]>,
     /// Whether the Up Next panel is shown.
     pub show_queue: bool,
     /// Playlist names (sorted).
@@ -136,6 +162,8 @@ pub struct AppState {
     pub rename_focus: bool,
     scan: Option<ScanHandle>,
     watch: Option<(LibraryWatcher, Receiver<ScanEvent>)>,
+    /// egui context used to wake the UI from background threads.
+    ctx: egui::Context,
     /// Album artwork textures (background-loaded, LRU).
     pub art: crate::artwork::ArtTextures,
     /// Persisted user settings.
@@ -164,7 +192,7 @@ impl AppState {
             nav: Nav::AllTracks,
             search: String::new(),
             search_changed_at: None,
-            tracks: Vec::new(),
+            tracks: Arc::from([]),
             albums: Vec::new(),
             artists: Vec::new(),
             genres: Vec::new(),
@@ -174,7 +202,7 @@ impl AppState {
             status: String::new(),
             player: Player::new(None),
             now: PlayerStatus::default(),
-            queue_items: Vec::new(),
+            queue_items: Arc::from([]),
             show_queue: false,
             playlists: Vec::new(),
             playlist_store,
@@ -183,6 +211,7 @@ impl AppState {
             rename_focus: false,
             scan: None,
             watch: None,
+            ctx: ctx.clone(),
             art: crate::artwork::ArtTextures::new(ctx),
             settings,
             settings_path,
@@ -204,13 +233,22 @@ impl AppState {
 
     fn start_scan(&mut self) {
         self.watch = None; // stop watching while scanning
-        self.scan = Some(scan_all_in_background(self.db_path.clone()));
+        let ctx = self.ctx.clone();
+        self.scan = Some(ScanHandle::start_with_notify(
+            self.db_path.clone(),
+            move || ctx.request_repaint(),
+        ));
         self.scanning = true;
         self.status = "Scanning…".into();
     }
 
     fn start_watch(&mut self) {
-        match LibraryWatcher::start(self.db_path.clone(), Duration::from_millis(1000)) {
+        let ctx = self.ctx.clone();
+        match LibraryWatcher::start_with_notify(
+            self.db_path.clone(),
+            Duration::from_millis(1000),
+            move || ctx.request_repaint(),
+        ) {
             Ok(w) => self.watch = Some(w),
             Err(e) => self.status = format!("Could not start watching: {e}"),
         }
@@ -220,11 +258,21 @@ impl AppState {
         (!self.search.is_empty()).then(|| self.search.clone())
     }
 
-    /// Reloads folders, genres and the lists for the current `nav` / `search`.
+    /// Reloads the sidebar and the lists for the current `nav` / `search`.
     pub fn reload(&mut self) {
-        self.selected_track = None;
+        self.reload_sidebar();
+        self.reload_view();
+    }
+
+    /// Reloads folders and genres from the library.
+    fn reload_sidebar(&mut self) {
         load_into(&mut self.status, &mut self.folders, self.lib.folders());
         load_into(&mut self.status, &mut self.genres, self.lib.list_genres());
+    }
+
+    /// Reloads the current view from the library or playlist store.
+    fn reload_view(&mut self) {
+        self.selected_track = None;
         self.playlist_positions.clear();
         let search = self.search_opt();
         let filter = match self.nav.clone() {
@@ -248,15 +296,20 @@ impl AppState {
             },
             Nav::Playlist(name) => return self.load_playlist_tracks(&name),
             Nav::Albums => {
+                self.tracks = Arc::from([]);
                 let albums = self.lib.list_albums(search.as_deref());
                 return load_into(&mut self.status, &mut self.albums, albums);
             }
             Nav::Artists => {
+                self.tracks = Arc::from([]);
                 return load_into(&mut self.status, &mut self.artists, self.lib.list_artists());
             }
-            Nav::Genres => return,
+            Nav::Genres => {
+                self.tracks = Arc::from([]);
+                return;
+            }
         };
-        load_into(
+        load_into_arc(
             &mut self.status,
             &mut self.tracks,
             self.lib.list_tracks(&filter),
@@ -276,7 +329,7 @@ impl AppState {
     pub fn set_nav(&mut self, nav: Nav) {
         if self.nav != nav {
             self.nav = nav;
-            self.reload();
+            self.reload_view();
         }
     }
 
@@ -305,7 +358,7 @@ impl AppState {
             }
         };
         self.playlist_positions = positions;
-        self.tracks = tracks;
+        self.tracks = Arc::from(tracks);
     }
 
     /// Registers a folder, reloads and starts a rescan.
@@ -335,7 +388,7 @@ impl AppState {
         if index >= self.tracks.len() {
             return;
         }
-        self.queue_items = self.tracks.clone();
+        self.queue_items = Arc::clone(&self.tracks);
         let paths: Vec<PathBuf> = self.queue_items.iter().map(|t| t.path.clone()).collect();
         self.player.play_queue(paths, index);
     }
@@ -411,7 +464,7 @@ impl AppState {
         if self.playlist_op("add to playlist", |st| st.add(name, paths))
             && self.current_playlist().as_deref() == Some(name)
         {
-            self.reload();
+            self.reload_view();
         }
     }
 
@@ -424,7 +477,7 @@ impl AppState {
             return;
         };
         if self.playlist_op("remove from playlist", |st| st.remove_at(&name, pos)) {
-            self.reload();
+            self.reload_view();
         }
     }
 
@@ -439,7 +492,7 @@ impl AppState {
             return;
         };
         if self.playlist_op("move in playlist", |st| st.move_item(&name, from, to)) {
-            self.reload();
+            self.reload_view();
             let row = if up {
                 track_index.saturating_sub(1)
             } else {
@@ -454,7 +507,8 @@ impl AppState {
     /// Handles scan/watch events, the delayed search, player status and
     /// artwork loading; call every frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let mut changed = false;
+        let mut library_changed = false;
+        let mut view_changed = false;
 
         // Full scan.
         let scan_events: Vec<ScanEvent> = self
@@ -468,7 +522,7 @@ impl AppState {
                 ScanEvent::Started { folder } => {
                     self.status = format!("Scanning: {}", folder.display());
                 }
-                ScanEvent::Finished { stats, .. } => changed |= stats.changed(),
+                ScanEvent::Finished { stats, .. } => library_changed |= stats.changed(),
                 ScanEvent::Failed { folder, error } => {
                     self.status = format!("{}: {error}", folder.display());
                 }
@@ -480,33 +534,31 @@ impl AppState {
             self.scanning = false;
             self.status.clear();
             self.start_watch();
-            changed = true;
         }
 
         // Folder watcher.
         if let Some((_, rx)) = &self.watch {
             for ev in rx.try_iter() {
                 if let ScanEvent::Finished { stats, .. } = ev {
-                    changed |= stats.changed();
+                    library_changed |= stats.changed();
                 }
             }
         }
 
         // Delayed search.
         if let Some(t) = self.search_changed_at {
-            if t.elapsed() >= Duration::from_millis(200) {
-                self.search_changed_at = None;
-                changed = true;
+            if let Some(wait) = search_wait(t.elapsed()) {
+                ctx.request_repaint_after(wait);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                self.search_changed_at = None;
+                view_changed = true;
             }
         }
 
-        if changed {
+        if library_changed {
             self.reload();
-        }
-        if self.scanning || self.watch.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if view_changed {
+            self.reload_view();
         }
 
         self.now = self.player.status();
@@ -591,9 +643,10 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{playlist_move_target, theme_pref, unique_playlist_name};
+    use super::{playlist_move_target, search_wait, theme_pref, unique_playlist_name};
     use eframe::egui;
     use maplay_core::settings::ThemeMode;
+    use std::time::Duration;
 
     #[test]
     fn test_unique_playlist_name_empty() {
@@ -640,5 +693,19 @@ mod tests {
         assert_eq!(theme_pref(ThemeMode::System), egui::ThemePreference::System);
         assert_eq!(theme_pref(ThemeMode::Light), egui::ThemePreference::Light);
         assert_eq!(theme_pref(ThemeMode::Dark), egui::ThemePreference::Dark);
+    }
+
+    #[test]
+    fn test_search_wait_boundaries() {
+        assert_eq!(
+            search_wait(Duration::from_millis(0)),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(
+            search_wait(Duration::from_millis(150)),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(search_wait(Duration::from_millis(200)), None);
+        assert_eq!(search_wait(Duration::from_millis(250)), None);
     }
 }
