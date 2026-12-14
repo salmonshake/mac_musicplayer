@@ -133,7 +133,7 @@ impl Screenshotter {
     fn save(&self, img: &egui::ColorImage) -> std::io::Result<()> {
         let bmp = self.png.with_extension("bmp");
         std::fs::write(&bmp, encode_bmp(img))?;
-        let st = std::process::Command::new("sips")
+        let st = std::process::Command::new("/usr/bin/sips")
             .args(["-s", "format", "png"])
             .arg(&bmp)
             .arg("--out")
