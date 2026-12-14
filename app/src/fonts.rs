@@ -9,6 +9,20 @@ const CANDIDATES: &[&str] = &[
     "/Library/Fonts/Arial Unicode.ttf",
 ];
 
+/// Moves egui's bundled monochrome emoji fonts (the ⚙ ☰ ◐ 🔀 🔁 icons) down
+/// so they sit level with the text and the drawn transport icons; since
+/// egui 0.38 they lay out higher than before. Call before `install_cjk_fonts`.
+pub fn lower_emoji_fonts(ctx: &egui::Context) {
+    const Y_OFFSET: f32 = 0.12;
+    let mut defs = egui::FontDefinitions::default();
+    for name in ["NotoEmoji-Regular", "emoji-icon-font"] {
+        if let Some(data) = defs.font_data.get_mut(name) {
+            std::sync::Arc::make_mut(data).tweak.y_offset_factor = Y_OFFSET;
+        }
+    }
+    ctx.set_fonts(defs);
+}
+
 /// Install CJK fonts into the egui context.
 ///
 /// Prioritizes Hiragino for all characters (including Latin) to eliminate
@@ -49,7 +63,7 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
                 families: vec![
                     InsertFontFamily {
                         family: egui::FontFamily::Proportional,
-                        priority: priority.clone(),
+                        priority,
                     },
                     InsertFontFamily {
                         family: egui::FontFamily::Monospace,

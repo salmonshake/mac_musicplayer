@@ -31,7 +31,7 @@ fn search_box(ui: &mut egui::Ui, state: &mut AppState) {
     let mut q = state.search.clone();
     let resp = ui.add(
         egui::TextEdit::singleline(&mut q)
-            .id(egui::Id::new("search_box"))
+            .id(egui::Id::unique("search_box"))
             .hint_text("Search")
             .desired_width(320.0),
     );

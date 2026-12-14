@@ -14,7 +14,10 @@ path = "src/main.rs"
 
 [dependencies]
 maplay-core = { path = "../core" }
-eframe = "0.36.2"
-egui_extras = "0.36.2"
+eframe = "0.38.0"
+# Same egui as eframe's; only turns on the bundled monochrome emoji fonts, which
+# egui 0.38 made optional (without them the transport icons render as colour emoji).
+egui = { version = "0.38.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+egui_extras = "0.38.0"
 rfd = "0.17.2"
 souvlaki = "0.8.3"

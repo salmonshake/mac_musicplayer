@@ -88,7 +88,8 @@ pub fn window_size() -> Option<[f32; 2]> {
 pub struct Screenshotter {
     png: PathBuf,
     frames: u32,
-    requested: bool,
+    /// Receives the image once requested (egui hands it to a callback).
+    shot: Option<std::sync::mpsc::Receiver<std::sync::Arc<egui::ColorImage>>>,
     done: bool,
 }
 
@@ -99,7 +100,7 @@ impl Screenshotter {
         Some(Self {
             png: PathBuf::from(png),
             frames: 0,
-            requested: false,
+            shot: None,
             done: false,
         })
     }
@@ -112,21 +113,22 @@ impl Screenshotter {
         ctx.request_repaint();
         self.frames += 1;
 
-        for ev in ctx.input(|i| i.events.clone()) {
-            if let egui::Event::Screenshot { image, .. } = ev {
-                if let Err(e) = self.save(&image) {
-                    eprintln!("screenshot failed: {e}");
-                }
-                self.done = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
+        if let Some(image) = self.shot.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let Err(e) = self.save(&image) {
+                eprintln!("screenshot failed: {e}");
             }
+            self.done = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
 
         let ready = (!scanning && self.frames >= 30) || self.frames >= 600;
-        if ready && !self.requested {
-            self.requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        if ready && self.shot.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.shot = Some(rx);
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+            });
         }
     }
 
@@ -179,7 +181,7 @@ pub fn encode_bmp(img: &egui::ColorImage) -> Vec<u8> {
 
     // Pixel data: bottom-up, BGR, rows padded to 4 bytes
     for y in (0..h).rev() {
-        for p in &img.pixels[y * w..(y + 1) * w] {
+        for p in &img.pixels()[y * w..(y + 1) * w] {
             buf.extend_from_slice(&[p.b(), p.g(), p.r()]);
         }
         buf.resize(buf.len() + padding, 0);

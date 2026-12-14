@@ -103,6 +103,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             style::apply(&cc.egui_ctx);
+            fonts::lower_emoji_fonts(&cc.egui_ctx);
             if fonts::install_cjk_fonts(&cc.egui_ctx).is_none() {
                 eprintln!("CJK font not found");
             }

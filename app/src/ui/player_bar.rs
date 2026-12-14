@@ -192,7 +192,7 @@ fn volume(ui: &mut egui::Ui, state: &mut AppState) {
 fn seek_bar(ui: &mut egui::Ui, state: &mut AppState, width: f32) {
     let duration = state.now_track().map(|t| t.duration_ms).unwrap_or(0);
     let pos = state.now.position_ms.min(duration);
-    let id = egui::Id::new("seek_drag");
+    let id = egui::Id::unique("seek_drag");
     let dragging: Option<u64> = ui.data(|d| d.get_temp::<u64>(id));
     let shown = dragging.unwrap_or(pos);
 

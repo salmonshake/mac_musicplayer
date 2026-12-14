@@ -105,7 +105,7 @@ pub fn art_image(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, size: f32
     let radius = (size * 0.06).max(4.0);
     match tex {
         Some(t) => {
-            let s = t.size_vec2();
+            let s = t.resolution_vec2();
             let scale = size / s.x.max(s.y).max(1.0);
             let fitted = egui::Rect::from_center_size(rect.center(), s * scale);
             egui::Image::new(t)
