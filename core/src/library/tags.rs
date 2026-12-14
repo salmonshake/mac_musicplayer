@@ -1,7 +1,8 @@
 //! Read metadata from audio files using lofty.
 
+use lofty::config::ParseOptions;
 use lofty::prelude::*;
-use lofty::read_from_path;
+use lofty::probe::Probe;
 use std::path::Path;
 
 use super::error::LibraryError;
@@ -40,7 +41,11 @@ impl TrackMeta {
 /// If the file cannot be parsed, returns `Err(LibraryError::Tag(..))`.
 /// A file with no tags is still Ok — `title` is set to the file stem.
 pub fn read_meta(path: &Path) -> Result<TrackMeta, LibraryError> {
-    let tagged = read_from_path(path).map_err(|e| LibraryError::Tag(e.to_string()))?;
+    // Embedded pictures are skipped: the scan does not use them, and they are
+    // often the largest part of the tags. Artwork is read when it is shown.
+    let tagged = Probe::open(path)
+        .and_then(|p| p.options(ParseOptions::new().read_cover_art(false)).read())
+        .map_err(|e| LibraryError::Tag(e.to_string()))?;
     let props = tagged.properties();
 
     let duration_ms = props.duration().as_millis() as u64;
