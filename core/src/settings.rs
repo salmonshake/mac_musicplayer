@@ -106,12 +106,20 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
+        // The device UID comes from the audio driver. One with a line break
+        // could add lines of its own, so such a UID is not saved (the default
+        // output is used next time).
+        let device = self
+            .output_device
+            .as_deref()
+            .filter(|uid| !uid.chars().any(char::is_control))
+            .unwrap_or("");
         format!(
             "theme={}\nbit_perfect={}\nhog_mode={}\noutput_device={}\n",
             self.theme.as_str(),
             on_off(self.bit_perfect),
             on_off(self.hog_mode),
-            self.output_device.as_deref().unwrap_or("")
+            device
         )
     }
 
@@ -133,6 +141,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_uid_cannot_add_lines() {
+        let s = Settings {
+            output_device: Some("usb-1\nhog_mode=on\nbit_perfect=on".into()),
+            ..Default::default()
+        };
+        assert_eq!(Settings::parse(&s.to_text()), Settings::default());
+    }
 
     #[test]
     fn theme_cycles() {
