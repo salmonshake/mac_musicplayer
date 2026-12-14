@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 maplay-core = { path = "../core" }
-eframe = "0.36.2"
-egui_extras = "0.36.2"
-rfd = "0.17.2"
-souvlaki = "0.8.3"
+eframe = "0.38.0"
+egui_extras = "0.38.0"
+rfd = "0.18.0"
+souvlaki = "0.9.3"
