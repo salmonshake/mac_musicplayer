@@ -5,7 +5,7 @@
 //! progress through an `mpsc` channel.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
 
 use super::ScanStats;
@@ -33,6 +33,20 @@ pub struct ScanHandle {
 }
 
 impl ScanHandle {
+    /// Like [`scan_all_in_background`], and calls `on_event` on the scanning
+    /// thread right after each [`ScanEvent`] is sent (for example to wake up
+    /// the UI, which then need not poll `events`).
+    pub fn start_with_notify(db_path: PathBuf, on_event: impl Fn() + Send + 'static) -> Self {
+        let (tx, rx) = channel();
+        let join = thread::spawn(move || {
+            run(db_path, |ev| {
+                let _ = tx.send(ev);
+                on_event();
+            })
+        });
+        ScanHandle { events: rx, join }
+    }
+
     /// Wait for the background scan to complete.
     pub fn wait(self) {
         let _ = self.join.join();
@@ -48,20 +62,18 @@ impl ScanHandle {
 /// If the database cannot be opened, sends a single `Failed` event
 /// (folder = *db_path*) followed by `AllDone`.
 pub fn scan_all_in_background(db_path: PathBuf) -> ScanHandle {
-    let (tx, rx) = channel();
-    let join = thread::spawn(move || run(db_path, tx));
-    ScanHandle { events: rx, join }
+    ScanHandle::start_with_notify(db_path, || {})
 }
 
-fn run(db_path: PathBuf, tx: Sender<ScanEvent>) {
+fn run(db_path: PathBuf, send: impl Fn(ScanEvent)) {
     let mut lib = match Library::open(&db_path) {
         Ok(l) => l,
         Err(e) => {
-            let _ = tx.send(ScanEvent::Failed {
+            send(ScanEvent::Failed {
                 folder: db_path.clone(),
                 error: e.to_string(),
             });
-            let _ = tx.send(ScanEvent::AllDone);
+            send(ScanEvent::AllDone);
             return;
         }
     };
@@ -69,31 +81,62 @@ fn run(db_path: PathBuf, tx: Sender<ScanEvent>) {
     let folders = match lib.folders() {
         Ok(f) => f,
         Err(e) => {
-            let _ = tx.send(ScanEvent::Failed {
+            send(ScanEvent::Failed {
                 folder: db_path.clone(),
                 error: e.to_string(),
             });
-            let _ = tx.send(ScanEvent::AllDone);
+            send(ScanEvent::AllDone);
             return;
         }
     };
 
     for (_, folder) in folders {
-        let _ = tx.send(ScanEvent::Started {
+        send(ScanEvent::Started {
             folder: folder.clone(),
         });
         match scan_folder(&mut lib, &folder) {
-            Ok(stats) => {
-                let _ = tx.send(ScanEvent::Finished { folder, stats });
-            }
-            Err(e) => {
-                let _ = tx.send(ScanEvent::Failed {
-                    folder,
-                    error: e.to_string(),
-                });
-            }
+            Ok(stats) => send(ScanEvent::Finished { folder, stats }),
+            Err(e) => send(ScanEvent::Failed {
+                folder,
+                error: e.to_string(),
+            }),
         }
     }
 
-    let _ = tx.send(ScanEvent::AllDone);
+    send(ScanEvent::AllDone);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn test_notify_runs_after_each_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lib.db");
+        let lib = Library::open(&db).unwrap();
+        lib.add_folder(&dir.path().join("missing")).unwrap();
+        drop(lib);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let h = ScanHandle::start_with_notify(db, move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut events = 0;
+        while let Ok(ev) = h.events.recv() {
+            events += 1;
+            if matches!(ev, ScanEvent::AllDone) {
+                break;
+            }
+        }
+        // The callback runs just after each send; once the thread has ended
+        // it has run once per event.
+        h.wait();
+        assert_eq!(events, 3); // Started, Finished, AllDone
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
 }

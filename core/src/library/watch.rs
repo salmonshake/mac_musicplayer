@@ -8,9 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +18,12 @@ use super::db::Library;
 use super::scan::scan_folder;
 use super::{LibraryError, ScanEvent};
 
+/// Message to the worker thread: a file-system event, or a request to stop.
+enum Msg {
+    Fs(notify::Result<notify::Event>),
+    Stop,
+}
+
 /// Handle to a running library folder watcher.
 ///
 /// Drops the underlying watcher and waits for the processing thread to exit.
@@ -27,8 +31,8 @@ pub struct LibraryWatcher {
     /// The OS file-system watcher.  The underscore prefix signals that the
     /// struct holds it only for its side-effect (keeping watches alive).
     _watcher: RecommendedWatcher,
-    /// Flag set by [`Drop`] to signal the worker thread to stop.
-    stop: Arc<AtomicBool>,
+    /// Wakes the worker thread with [`Msg::Stop`] on [`Drop`].
+    stop: Sender<Msg>,
     /// Handle to the worker thread, taken by [`Drop`].
     join: Option<JoinHandle<()>>,
 }
@@ -55,6 +59,17 @@ impl LibraryWatcher {
         db_path: PathBuf,
         debounce: Duration,
     ) -> Result<(Self, Receiver<ScanEvent>), LibraryError> {
+        Self::start_with_notify(db_path, debounce, || {})
+    }
+
+    /// Like [`start`](Self::start), and calls `on_event` on the worker thread
+    /// right after each [`ScanEvent`] is sent (for example to wake up the UI,
+    /// which then need not poll the receiver).
+    pub fn start_with_notify(
+        db_path: PathBuf,
+        debounce: Duration,
+        on_event: impl Fn() + Send + 'static,
+    ) -> Result<(Self, Receiver<ScanEvent>), LibraryError> {
         // 1. Read registered folders.
         let lib = Library::open(&db_path)?;
         let folders: Vec<PathBuf> = lib
@@ -63,9 +78,12 @@ impl LibraryWatcher {
         drop(lib);
 
         // 2. Create the OS file-system watcher.
-        let (fs_tx, fs_rx) = channel::<notify::Result<notify::Event>>();
-        let mut watcher =
-            notify::recommended_watcher(fs_tx).map_err(|e| LibraryError::Watch(e.to_string()))?;
+        let (msg_tx, msg_rx) = channel::<Msg>();
+        let fs_tx = msg_tx.clone();
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = fs_tx.send(Msg::Fs(res));
+        })
+        .map_err(|e| LibraryError::Watch(e.to_string()))?;
 
         // 3. Register each existing folder for recursive watching.
         //    Keep (registered path, canonical path) pairs: FSEvents reports
@@ -87,16 +105,18 @@ impl LibraryWatcher {
 
         // 4. Spawn the worker thread.
         let (ev_tx, ev_rx) = channel::<ScanEvent>();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop);
+        let notify = move |ev: ScanEvent| {
+            let _ = ev_tx.send(ev);
+            on_event();
+        };
         let join = thread::spawn(move || {
-            worker(db_path, folders, fs_rx, ev_tx, debounce, stop_clone);
+            worker(db_path, folders, msg_rx, notify, debounce);
         });
 
         Ok((
             Self {
                 _watcher: watcher,
-                stop,
+                stop: msg_tx,
                 join: Some(join),
             },
             ev_rx,
@@ -106,7 +126,9 @@ impl LibraryWatcher {
 
 impl Drop for LibraryWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // Wakes the worker even while it waits for events; a scan already
+        // running finishes first.
+        let _ = self.stop.send(Msg::Stop);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -117,23 +139,24 @@ impl Drop for LibraryWatcher {
 ///
 /// * `db_path` — path to the library database (re-opened per scan).
 /// * `folders` — (registered path, canonical path) of each registered folder.
-/// * `fs_rx` — receiver for file-system events.
-/// * `ev_tx` — sender for scan progress events.
+/// * `rx` — file-system events, and [`Msg::Stop`] from [`Drop`].
+/// * `send` — delivers scan progress events.
 /// * `debounce` — minimum time between the last event and the scan.
-/// * `stop` — flag set by [`Drop`] to request termination.
+///
+/// Sleeps until an event arrives, or until the earliest pending folder is
+/// due; it does not wake up while nothing changes.
 fn worker(
     db_path: PathBuf,
     folders: Vec<(PathBuf, PathBuf)>,
-    fs_rx: Receiver<notify::Result<notify::Event>>,
-    ev_tx: Sender<ScanEvent>,
+    rx: Receiver<Msg>,
+    send: impl Fn(ScanEvent),
     debounce: Duration,
-    stop: Arc<AtomicBool>,
 ) {
     // Open the library.  If we cannot open it, report the failure and exit.
     let mut lib = match Library::open(&db_path) {
         Ok(l) => l,
         Err(e) => {
-            let _ = ev_tx.send(ScanEvent::Failed {
+            send(ScanEvent::Failed {
                 folder: db_path.clone(),
                 error: e.to_string(),
             });
@@ -145,12 +168,12 @@ fn worker(
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
 
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-
-        match fs_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(event)) => {
+        let msg = match debounce_wait(&pending, debounce, Instant::now()) {
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match msg {
+            Ok(Msg::Fs(Ok(event))) => {
                 for p in &event.paths {
                     // Try canonicalising the event path.  On macOS, FSEvents
                     // may return `/private/var/...` instead of `/var/...`.
@@ -168,11 +191,11 @@ fn worker(
                     }
                 }
             }
-            Ok(Err(_)) => {
+            Ok(Msg::Fs(Err(_))) => {
                 // Watcher error — ignore and keep going.
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
         }
 
         // Check for folders that have been idle long enough to scan.
@@ -186,19 +209,69 @@ fn worker(
         for f in ready {
             pending.remove(&f);
 
-            let _ = ev_tx.send(ScanEvent::Started { folder: f.clone() });
+            send(ScanEvent::Started { folder: f.clone() });
 
             match scan_folder(&mut lib, &f) {
-                Ok(stats) => {
-                    let _ = ev_tx.send(ScanEvent::Finished { folder: f, stats });
-                }
-                Err(e) => {
-                    let _ = ev_tx.send(ScanEvent::Failed {
-                        folder: f,
-                        error: e.to_string(),
-                    });
-                }
+                Ok(stats) => send(ScanEvent::Finished { folder: f, stats }),
+                Err(e) => send(ScanEvent::Failed {
+                    folder: f,
+                    error: e.to_string(),
+                }),
             }
         }
+    }
+}
+
+/// How long until the earliest pending folder is due for a scan (zero if
+/// one is overdue), or `None` when nothing is pending.
+fn debounce_wait(
+    pending: &HashMap<PathBuf, Instant>,
+    debounce: Duration,
+    now: Instant,
+) -> Option<Duration> {
+    pending
+        .values()
+        .map(|t| debounce.saturating_sub(now.saturating_duration_since(*t)))
+        .min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_debounce_wait() {
+        let now = Instant::now();
+        let d = Duration::from_millis(1000);
+        let mut pending = HashMap::new();
+        assert_eq!(debounce_wait(&pending, d, now), None);
+        pending.insert(PathBuf::from("/a"), now - Duration::from_millis(300));
+        assert_eq!(
+            debounce_wait(&pending, d, now),
+            Some(Duration::from_millis(700))
+        );
+        pending.insert(PathBuf::from("/b"), now - Duration::from_millis(900));
+        assert_eq!(
+            debounce_wait(&pending, d, now),
+            Some(Duration::from_millis(100))
+        );
+        pending.insert(PathBuf::from("/c"), now - Duration::from_millis(5000));
+        assert_eq!(debounce_wait(&pending, d, now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_idle_watcher_stops_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lib.db");
+        drop(Library::open(&db).unwrap());
+        let (w, _rx) = LibraryWatcher::start(db, Duration::from_millis(50)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        drop(w);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }
