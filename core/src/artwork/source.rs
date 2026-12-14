@@ -68,7 +68,24 @@ pub fn find_artwork_bytes(track: &Path) -> Option<Vec<u8>> {
     }
     let dir = track.parent()?;
     let p = folder_image(dir)?;
-    std::fs::read(p).ok()
+    read_capped(&p, MAX_FOLDER_IMAGE)
+}
+
+/// Largest folder image read. (Embedded pictures are capped by lofty's
+/// allocation limit, 16 MiB.)
+const MAX_FOLDER_IMAGE: u64 = 64 * 1024 * 1024;
+
+/// The file's bytes, or `None` when it is larger than `max` (checked while
+/// reading too, in case it grows in between).
+fn read_capped(p: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(p).ok()?;
+    if f.metadata().ok()?.len() > max {
+        return None;
+    }
+    let mut v = Vec::new();
+    f.take(max + 1).read_to_end(&mut v).ok()?;
+    (v.len() as u64 <= max).then_some(v)
 }
 
 #[cfg(test)]
@@ -115,6 +132,15 @@ mod tests {
         fs::write(tmp.path().join("README"), b"readme").unwrap();
         fs::write(tmp.path().join("cover.png"), b"IMG").unwrap();
         assert_eq!(folder_image(tmp.path()), Some(tmp.path().join("cover.png")));
+    }
+
+    #[test]
+    fn read_capped_refuses_large_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("cover.jpg");
+        fs::write(&p, [7u8; 100]).unwrap();
+        assert_eq!(read_capped(&p, 100).map(|v| v.len()), Some(100));
+        assert!(read_capped(&p, 99).is_none());
     }
 
     #[test]

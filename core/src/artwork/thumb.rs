@@ -5,6 +5,26 @@ use image::codecs::jpeg::JpegEncoder;
 /// Longest side of cached thumbnails (Retina for a 160pt header).
 pub const THUMB_SIZE: u32 = 320;
 
+/// Widest or tallest picture decoded. Cover art is rarely above 3000 px; a
+/// crafted header can claim far more than its few bytes hold.
+const MAX_SIDE: u32 = 8192;
+/// Memory the decoder may use for one picture (8192² RGBA is 256 MiB).
+const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Decode with limits, so that a picture from a music file or folder cannot
+/// make the loader allocate more than `MAX_ALLOC`.
+fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// Decoded RGBA pixels ready to upload as a texture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thumb {
@@ -15,7 +35,7 @@ pub struct Thumb {
 
 /// Decode any supported image, shrink it to fit max x max (never enlarge), and encode as JPEG (quality 85).
 pub fn make_thumbnail_jpeg(bytes: &[u8], max: u32) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = decode(bytes)?;
     let img = if img.width() > max || img.height() > max {
         img.thumbnail(max, max)
     } else {
@@ -31,7 +51,7 @@ pub fn make_thumbnail_jpeg(bytes: &[u8], max: u32) -> Option<Vec<u8>> {
 
 /// Decode image bytes (e.g. a cached JPEG) to RGBA.
 pub fn decode_rgba(bytes: &[u8]) -> Option<Thumb> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = decode(bytes)?.to_rgba8();
     Some(Thumb {
         width: img.width(),
         height: img.height(),
@@ -70,6 +90,13 @@ mod tests {
         let thumb = decode_rgba(&jpeg.unwrap());
         assert_eq!(thumb.as_ref().unwrap().width, 100);
         assert_eq!(thumb.as_ref().unwrap().height, 50);
+    }
+
+    #[test]
+    fn refuses_pictures_beyond_the_limit() {
+        // Small in bytes and in memory, but wider than any cover.
+        assert!(make_thumbnail_jpeg(&png(MAX_SIDE + 1, 4), THUMB_SIZE).is_none());
+        assert!(make_thumbnail_jpeg(&png(MAX_SIDE, 4), THUMB_SIZE).is_some());
     }
 
     #[test]
