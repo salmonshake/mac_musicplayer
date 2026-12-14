@@ -29,7 +29,8 @@ pub enum ScanEvent {
 pub struct ScanHandle {
     /// Receiver for scan events.
     pub events: Receiver<ScanEvent>,
-    join: JoinHandle<()>,
+    /// None when no thread could be started (the events say so).
+    join: Option<JoinHandle<()>>,
 }
 
 impl ScanHandle {
@@ -38,18 +39,36 @@ impl ScanHandle {
     /// the UI, which then need not poll `events`).
     pub fn start_with_notify(db_path: PathBuf, on_event: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = channel();
-        let join = thread::spawn(move || {
-            run(db_path, |ev| {
-                let _ = tx.send(ev);
-                on_event();
-            })
-        });
+        let fail_tx = tx.clone();
+        let fail_path = db_path.clone();
+        let spawned = thread::Builder::new()
+            .name("maplay-scan".into())
+            .spawn(move || {
+                run(db_path, |ev| {
+                    let _ = tx.send(ev);
+                    on_event();
+                })
+            });
+        let join = match spawned {
+            Ok(j) => Some(j),
+            Err(e) => {
+                // Report it like a scan that could not open the library.
+                let _ = fail_tx.send(ScanEvent::Failed {
+                    folder: fail_path,
+                    error: format!("could not start the scan: {e}"),
+                });
+                let _ = fail_tx.send(ScanEvent::AllDone);
+                None
+            }
+        };
         ScanHandle { events: rx, join }
     }
 
     /// Wait for the background scan to complete.
     pub fn wait(self) {
-        let _ = self.join.join();
+        if let Some(j) = self.join {
+            let _ = j.join();
+        }
     }
 }
 

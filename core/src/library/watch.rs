@@ -109,9 +109,10 @@ impl LibraryWatcher {
             let _ = ev_tx.send(ev);
             on_event();
         };
-        let join = thread::spawn(move || {
-            worker(db_path, folders, msg_rx, notify, debounce);
-        });
+        let join = thread::Builder::new()
+            .name("maplay-watch".into())
+            .spawn(move || worker(db_path, folders, msg_rx, notify, debounce))
+            .map_err(|e| LibraryError::Watch(e.to_string()))?;
 
         Ok((
             Self {
