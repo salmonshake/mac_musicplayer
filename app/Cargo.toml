@@ -1,6 +1,6 @@
 [package]
 name = "maplay-app"
-version = "0.1.0"
+version.workspace = true
 description = "Maplay: a lightweight music player for macOS"
 edition.workspace = true
 license.workspace = true
