@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0 — 2026-12-15
+
+First tagged version.
+
+- Music player for macOS on Apple Silicon: FLAC, ALAC, MP3, AAC (including
+  HE-AAC), WAV, AIFF and Ogg Vorbis; gapless playback with AAC/MP3 encoder
+  delay and padding removed; seek, queue, shuffle and repeat.
+- Bit-perfect mode: the output device's sample rate follows each track and the
+  software volume is bypassed; optional exclusive access (hog mode); the
+  device's rate is put back when the mode is turned off. Not offered on
+  Bluetooth or AirPlay outputs.
+- Output device selection, with a fallback to the default output when a device
+  is unplugged.
+- A library built from chosen folders: incremental scans, FSEvents watching and
+  a SQLite cache that can be deleted and rebuilt; browse by album, artist,
+  genre or all tracks, with search; virtualized lists.
+- Playlists as `.m3u8` files, independent of the library database.
+- Album artwork from the tags or a folder image, with a thumbnail cache.
+- Media keys and Now Playing; light, dark or system theme; English UI with
+  Japanese and other CJK text.
+- `scripts/bundle.sh` builds `Maplay.app` (ad hoc signature, hardened runtime)
+  and `scripts/install.sh` installs it into `/Applications`.
+- Called MacMusicPlay during development: on its first start Maplay moves
+  `~/Library/Application Support/MacMusicPlay` to `…/Maplay`.

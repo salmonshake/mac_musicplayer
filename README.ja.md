@@ -1,84 +1,94 @@
 # Maplay
 
-Rust だけで書かれた、軽量でネイティブな macOS 用の音楽プレーヤーです。
+[English](README.md)
 
-[English](README.md) | 日本語
+Rust で書いた、軽量でネイティブな macOS 用の音楽プレーヤーです。
 
 Maplay は、すでに持っているファイルをそのまま再生します。取り込みもコピーも不要です。
 音楽フォルダを指定すると、検索できる高速なライブラリを常に最新に保ちます。音は Core Audio に直接出力し、
 ギャップレス再生と、任意で使えるビットパーフェクトモードに対応しています。
 
+Maplay は個人のプロジェクトです。Apple Silicon の Mac で毎日使っていて、動作確認は 1 台の Mac で行っています。
+Apple とは関係がなく、Apple の承認を受けたものでもありません。
+
 ![ダークモードで全曲一覧を表示し、1曲を再生している Maplay](docs/screenshots/tracks-dark.png)
 
 <sub>スクリーンショットは、架空のアーティストと生成したジャケットで作ったデモ用ライブラリです。</sub>
 
-> **状態:** 開発初期（0.1.0）です。Apple Silicon の Mac で日常的に使う目的で作っていて、動作確認は
-> 1 台の Mac でしか行っていません。荒い部分があります。バイナリの配布はまだなく、ソースからビルドして使います。
+## 主な機能
 
-## 機能
+- FLAC、ALAC、MP3、AAC（HE-AAC を含む）、WAV、AIFF、Ogg Vorbis
+- ギャップレス再生（AAC / MP3 のエンコーダ遅延と末尾のパディングも補正）
+- ビットパーフェクトモード: 出力デバイスのサンプルレートを曲ごとに合わせ、ソフトウェア音量を使いません。
+  任意で排他アクセス（hog mode）も使えます。成立しない Bluetooth や AirPlay の出力では選べません
+- 出力デバイスの選択（デバイスが抜かれたときはデフォルトの出力に切り替え）
+- 選んだフォルダからライブラリを作成: ファイルはコピーも移動もせず、変更は自動で検知し（FSEvents）、
+  再スキャンは差分だけです
+- アルバム・アーティスト・ジャンル・全曲で閲覧でき、すぐに検索できます。一覧は仮想化していて、数万曲でも軽快です
+- プレイリスト（通常の `.m3u8` ファイル）、キュー（Up Next）、シャッフル、リピート
+- アルバムアート（タグの画像か `cover.jpg` / `folder.png`。サムネイルをキャッシュ）
+- メディアキーと「再生中」表示
+- ライト・ダーク・システム連動のテーマ。日本語などの CJK 文字も正しく表示します
 
-- **対応フォーマット:** FLAC、ALAC、MP3、AAC（HE-AAC を含む）、WAV、AIFF、Ogg Vorbis
-- **ギャップレス再生**（AAC / MP3 のエンコーダ遅延と末尾のパディングも補正）
-- **ビットパーフェクトモード:** 出力デバイスのサンプルレートを曲ごとに合わせ、ソフトウェア音量を使いません。
-  任意で排他アクセス（hog mode）も使えます。成立しない Bluetooth や AirPlay の出力では選べません。
-- **出力デバイスの選択**（デバイスが抜かれたときは自動でデフォルトに切り替え）
-- **選んだフォルダからライブラリを作成** — ファイルはコピーも移動もしません。変更は自動で検知し（FSEvents）、再スキャンは差分だけです
-- **アルバム・アーティスト・ジャンル・全曲**で閲覧でき、すぐに検索できます。一覧は仮想化していて、数万曲でも軽快です
-- **プレイリスト**は通常の `.m3u8` ファイルとして保存し、ライブラリのデータベースとは独立しています
-- **キュー**（Up Next）、シャッフル、リピート
-- **アルバムアート:** タグの埋め込み画像か `cover.jpg` / `folder.png` を使い、サムネイルをキャッシュします
-- **メディアキーと「再生中」表示**に対応
-- **ライト・ダーク・システム連動**のテーマ。日本語などの CJK 文字も正しく表示します
+## プライバシー
+
+- Maplay はネットワークを使いません。
+- 音楽ファイルは読むだけです。タグの書き込みやファイルの変更はしません。
+- 保存するものは、すべて Mac の中の `~/Library/Application Support/Maplay/` に置きます。
+
+  | パス | 内容 |
+  |---|---|
+  | `library.db` | ライブラリのキャッシュ（SQLite）。消しても再スキャンで復元されます |
+  | `playlists/*.m3u8` | プレイリスト |
+  | `settings.txt` | テーマ、ビットパーフェクトモード、排他アクセス、出力デバイス |
+  | `artwork/` | サムネイルのキャッシュ。消しても問題ありません |
 
 ## 動作環境
 
 - macOS 14 以降、Apple Silicon（arm64）
-- 最近の安定版 Rust ツールチェーン（edition 2024。開発に使ったのは Rust 1.98）
+- Rust 1.100.1（edition 2024）。`rust-toolchain.toml` で固定していて、rustup が自動で入れます
+- Xcode Command Line Tools（リンカと `codesign` のため）
 
-## ビルドと起動
-
-```sh
-cargo run --release -p maplay-app
-```
-
-アイコンと Info.plist、アドホック署名を含む `Maplay.app` を作って、インストールするには:
+## ビルドとインストール
 
 ```sh
-scripts/bundle.sh              # dist/Maplay.app を作成
-scripts/bundle.sh --install    # さらに /Applications にコピー
+git clone https://github.com/salmonshake/mac_musicplayer.git
+cd mac_musicplayer
+
+# 1. Maplay.app を作る（target/dist/Maplay.app）
+scripts/bundle.sh
+
+# 2. /Applications にインストールする
+scripts/install.sh
 ```
 
-署名はアドホック署名です。自分でビルドしたものを自分の Mac で動かすだけなら十分です。ほかの人に配るには、
-Developer ID での署名と公証が必要です。
+インストールしたら Maplay を開き、サイドバーの **Add folder…** で音楽フォルダを選びます。
+曲をダブルクリックすると再生します。
 
-## 使い方
+アプリはアドホック署名で、ハードンドランタイムを有効にしています。自分の Mac でビルドしたものを使うには
+これで十分です。ほかの人に配るには、Developer ID での署名と公証が必要です。
 
-サイドバーの **Add folder…** で音楽フォルダを選びます。曲をダブルクリックすると再生します。
+更新するときは、Maplay を終了してから pull し、上の 2 つの手順をもう一度実行します。削除するには:
+
+```sh
+scripts/install.sh --remove
+```
+
+ライブラリ・プレイリスト・設定は、`~/Library/Application Support/Maplay/` を消すまで残ります。
+
+### 使い方
 
 ![ライトモードのアルバム画面](docs/screenshots/album-light.png)
 
 | キー | 動作 |
-| --- | --- |
+|---|---|
 | Space | 再生 / 一時停止 |
 | ⌘→ / ⌘← | 次の曲 / 前の曲 |
-| ⌘F | 検索欄にフォーカス（Esc で内容を消去） |
+| ⌘F | 検索（Esc で内容を消去） |
 | メディアキー | 再生 / 一時停止、次、前 |
 
-曲を右クリックするとプレイリストに追加できます。ツールバーの ⚙ メニューに、ビットパーフェクトモード・排他アクセス・
-出力デバイスがあります。その隣のボタンでテーマを切り替えます。
-
-### データの保存場所
-
-すべて `~/Library/Application Support/Maplay/` の下にあります。
-
-| パス | 内容 |
-| --- | --- |
-| `library.db` | ライブラリのキャッシュ（SQLite）。消しても再スキャンで復元されます |
-| `playlists/*.m3u8` | プレイリスト |
-| `settings.txt` | テーマ、ビットパーフェクト、排他アクセス、出力デバイス |
-| `artwork/` | サムネイルのキャッシュ。消しても問題ありません |
-
-正はファイルのタグです。Maplay が音楽ファイルに書き込むことはありません。
+曲を右クリックするとプレイリストに追加できます。ツールバーの ⚙ メニューに、ビットパーフェクトモード・
+排他アクセス・出力デバイスがあります。その隣のボタンでテーマを切り替えます。
 
 ## 開発
 
@@ -86,49 +96,55 @@ Developer ID での署名と公証が必要です。
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run --release -p maplay-app
 ```
 
-ワークスペースは 2 つのクレートでできています。
+| クレート | 役割 |
+|---|---|
+| `core`（`maplay-core`） | Core Audio の出力とデバイス（`unsafe` はここだけで、安全なラッパーの中）、デコード、再生エンジン、ライブラリのスキャンとクエリ、プレイリスト、アートワーク、設定 |
+| `app`（`maplay-app`、バイナリ名 `maplay`） | egui / eframe の UI |
 
-- `core/`（`maplay-core`）— UI 以外のすべて。Core Audio の出力とデバイス管理（`unsafe` はここだけで、安全な API で包んでいます）、
-  デコード、再生エンジン、ライブラリのスキャンとクエリ、プレイリスト、アートワーク、設定
-- `app/`（`maplay-app`、バイナリ名は `maplay`）— egui / eframe の UI
-
-仕組み: 音声は AudioToolbox（`ExtAudioFile`）でデコードします。Ogg Vorbis だけは
+音声は AudioToolbox（`ExtAudioFile`）でデコードします。Ogg Vorbis だけは
 [symphonia](https://github.com/pdeljanov/Symphonia) を使います。デコードスレッドがロックフリーのリングバッファ
 （[rtrb](https://github.com/mgeier/rtrb)）に書き込み、Core Audio のレンダーコールバックがそれを読み出します。
 このコールバックの中では、ロック・メモリ確保・I/O を一切行いません。ライブラリは、
 [lofty](https://github.com/Serial-ATA/lofty-rs) で読んだタグの SQLite キャッシュです。
 
-### テスト用の音源
-
-音源ファイルが必要なテストは、`testdata/` がなければ自動でスキップされます。生成するには（`sox`、`lame`、macOS の
-`afconvert` が必要）:
+音源ファイルが必要なテストは、`testdata/` がなければ自動でスキップされます。生成するには（`sox`、`lame`、
+macOS の `afconvert` が必要）:
 
 ```sh
 brew install sox lame
 scripts/gen-test-audio.sh
 ```
 
-実際の出力デバイスを開くテストもありますが、音は必ずミュートです。ビットパーフェクトのテストは、デフォルトデバイスの
-サンプルレートを一時的に切り替えて、終了後に元へ戻します。デバイスがなければスキップされます。
-
-### 開発用のスクリーンショット
+実際の出力デバイスを開くテストもありますが、音は必ずミュートです。ビットパーフェクトのテストは、
+デフォルトデバイスのサンプルレートを一時的に切り替えて、元に戻します。出力デバイスがなければスキップされます。
 
 `MAPLAY_SCREENSHOT=<file.png>` を指定すると、アプリは 1 フレームをそのファイルに描画して終了します。
 `MAPLAY_THEME=light|dark`、`MAPLAY_NAV=albums|artists|genres|album`、`MAPLAY_PLAY=<行>`（ミュートで再生）、
-`MAPLAY_SELECT=<行>` を組み合わせると、特定の状態を撮影できます。`MAPLAY_WINDOW=1440x900` でウィンドウの大きさを、
-`MAPLAY_VOLUME=<0-100>` で再生音量を指定できます（音量は、無音のライブラリでない限り既定の 0 のままにしてください）。
-画面のロックを解除しておく必要があります。
+`MAPLAY_SELECT=<行>`、`MAPLAY_WINDOW=1440x900`、`MAPLAY_VOLUME=<0-100>`（無音のライブラリでない限り既定の 0 のまま）
+で撮影する状態を決めます。画面のロックを解除しておく必要があります。
 
-### ドキュメント
+設計と守るべきルールは [docs/spec.md](docs/spec.md)、UI の元にしたモックアップは
+[docs/gui-mockup.webp](docs/gui-mockup.webp) にあります。
 
-- [`docs/spec.md`](docs/spec.md) — 設計と守るべきルール（日本語）
-- [`docs/gui-mockup.webp`](docs/gui-mockup.webp) — UI が従っているモックアップ
+予定していないもの: CUE シート、ネットワーク共有、DSD / APE / WMA、タグ編集、EQ、クロスフェード、ReplayGain、
+歌詞、スクロブル。Opus は将来追加するかもしれません。
 
-## 予定していないもの
+## 謝辞
 
-CUE シート、ネットワーク共有、DSD / APE / WMA、タグ編集、EQ、クロスフェード、ReplayGain、歌詞、スクロブル。Opus は将来追加するかもしれません。
+Maplay は多くのオープンソースの成果の上に成り立っています。特に
+[egui](https://github.com/emilk/egui)、[objc2](https://github.com/madsmtm/objc2)、
+[symphonia](https://github.com/pdeljanov/Symphonia)、[lofty](https://github.com/Serial-ATA/lofty-rs)、
+[rusqlite](https://github.com/rusqlite/rusqlite) と [SQLite](https://sqlite.org/)、
+[rtrb](https://github.com/mgeier/rtrb)、[notify](https://github.com/notify-rs/notify)、
+[souvlaki](https://github.com/Sinono3/souvlaki)、[image](https://github.com/image-rs/image) の開発者の皆さんに感謝します。
+
+## 不具合の報告・貢献・セキュリティ
+
+Issue やプルリクエストを歓迎します。セキュリティの問題は、[SECURITY.md](SECURITY.md) の手順で非公開で
+報告してください。変更点は [CHANGELOG.md](CHANGELOG.md) にまとめています。
 
 ## ライセンス
 
