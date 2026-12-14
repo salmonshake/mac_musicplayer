@@ -26,4 +26,8 @@ Only the latest release (and `main`) gets fixes.
   other paths in it are ignored.
 - Its data (library cache, playlists, settings and artwork thumbnails) stays in
   `~/Library/Application Support/Maplay/`.
+- Files in your music folders are treated as untrusted: a track whose header
+  claims a format no real track has (sample rate outside 8–768 kHz, more than
+  32 channels) is skipped, cover pictures are decoded with limits (8192 px a
+  side, 256 MiB) and folder images over 64 MiB are ignored.
 - The app is built with the hardened runtime.

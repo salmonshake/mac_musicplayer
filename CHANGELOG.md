@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Faster with large libraries: the full track list of 30,000 tracks loads in
+  about 13 ms instead of 32 ms, albums in 3.5 ms instead of 7 ms, and the first
+  scan reads tags on up to four threads (about 2.3 times faster). The library
+  database is migrated once, in place, to new indexes (schema version 2); an
+  older Maplay can still open it.
+- Uses less power when idle: the playback engine, the folder watcher and the
+  window no longer wake up while nothing happens (the engine woke 200 times a
+  second, the window twice a second).
+- The Up Next panel scrolls, and builds only the rows on screen.
+- Hardening: tracks with impossible stream formats are skipped, cover
+  pictures are decoded with size and memory limits, the audio device's stream
+  configuration is read within the bytes the driver returned, and a device
+  UID can no longer add lines to settings.txt.
+
 ## 0.1.0 — 2026-12-15
 
 First tagged version.
