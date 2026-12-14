@@ -11,6 +11,12 @@ use rusqlite::{OptionalExtension, params_from_iter};
 use super::LibraryError;
 use crate::library::Library;
 
+/// Order of `list_tracks` without an album. `idx_tracks_default_order` in
+/// db.rs indexes exactly these terms, so the full list needs no sort; change
+/// both together (a test checks that the index is still used).
+pub(crate) const DEFAULT_ORDER: &str = "CASE WHEN album_artist = '' THEN artist ELSE album_artist END COLLATE NOCASE, \
+     album COLLATE NOCASE, disc_no IS NULL, disc_no, track_no IS NULL, track_no";
+
 /// Column list for SELECT queries on the tracks table.
 pub(crate) const TRACK_COLUMNS: &str = "id, path, title, artist, album, album_artist, album_key, genre, \
      track_no, disc_no, year, duration_ms, sample_rate, bit_depth, bitrate_kbps";
@@ -183,8 +189,7 @@ impl Library {
         let order_by = if f.album_key.is_some() {
             "disc_no IS NULL, disc_no, track_no IS NULL, track_no, title COLLATE NOCASE"
         } else {
-            "CASE WHEN album_artist = '' THEN artist ELSE album_artist END COLLATE NOCASE, \
-             album COLLATE NOCASE, disc_no IS NULL, disc_no, track_no IS NULL, track_no"
+            DEFAULT_ORDER
         };
         let sql = format!(
             "SELECT {TRACK_COLUMNS} FROM tracks {} ORDER BY {order_by}",

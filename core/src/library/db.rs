@@ -7,14 +7,24 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::{LibraryError, TrackMeta};
 
+/// Schema version stored in `PRAGMA user_version`.
+///
+/// - 1: tables plus indexes on folder_id, album_key, artist, title, genre.
+/// - 2: same tables; indexes matched to the queries (see `SCHEMA`). Version 1
+///   databases are migrated in place by `init`. An older Maplay that opens a
+///   version 2 database recreates its own indexes and sets the version back
+///   to 1, so going back and forth is safe.
+const SCHEMA_VERSION: i64 = 2;
+
 /// Schema DDL for the library database.
 ///
-/// Uses `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`
-/// so that `open` and `open_in_memory` can run it safely on every call.
+/// Idempotent (`IF NOT EXISTS` / `IF EXISTS`), and run by `init` only when
+/// the database is older than `SCHEMA_VERSION`. The table definitions are
+/// the same as in version 1; only the indexes changed.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS folders(
     id   INTEGER PRIMARY KEY,
@@ -43,11 +53,25 @@ CREATE TABLE IF NOT EXISTS tracks(
     bitrate_kbps   INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_tracks_folder_id ON tracks(folder_id);
+-- Version 1 indexes that no query uses (title) or that a covering index
+-- below replaces (folder_id).
+DROP INDEX IF EXISTS idx_tracks_title;
+DROP INDEX IF EXISTS idx_tracks_folder_id;
+
+-- file_states() reads only these columns; also serves ON DELETE CASCADE.
+CREATE INDEX IF NOT EXISTS idx_tracks_folder_state ON tracks(folder_id, path, mtime_ns, size);
+-- One album's tracks, in disc/track order.
 CREATE INDEX IF NOT EXISTS idx_tracks_album_key ON tracks(album_key, disc_no, track_no);
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
-CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
 CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks(genre);
+-- The default list_tracks order, so the full list needs no sort. Must stay
+-- identical to the ORDER BY in query.rs.
+CREATE INDEX IF NOT EXISTS idx_tracks_default_order ON tracks(
+    CASE WHEN album_artist = '' THEN artist ELSE album_artist END COLLATE NOCASE,
+    album COLLATE NOCASE, disc_no IS NULL, disc_no, track_no IS NULL, track_no);
+-- Covers list_albums() without a search.
+CREATE INDEX IF NOT EXISTS idx_tracks_album_summary
+    ON tracks(album_key, album, album_artist, artist, year, duration_ms);
 "#;
 
 /// Handle to the library database.
@@ -65,11 +89,19 @@ pub struct FileState {
 impl Library {
     /// Open an on-disk library at *path*.
     ///
-    /// Enables WAL mode and foreign keys, then creates the schema.
+    /// Enables WAL mode and foreign keys, then creates or migrates the schema.
+    ///
+    /// `synchronous = NORMAL` is the usual setting for WAL: a power cut can
+    /// lose the last commits but never corrupts the file, and the database is
+    /// only a cache that the next scan fills in again.
     pub fn open(path: &Path) -> Result<Self, LibraryError> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Up to 16 MiB of pages per connection (the default is 2 MiB); it only
+        // grows to what is read, and 30,000 tracks take about 16 MiB on disk.
+        conn.pragma_update(None, "cache_size", -16000)?;
         Self::init(&conn)?;
         Ok(Library { conn })
     }
@@ -83,12 +115,29 @@ impl Library {
         Ok(Library { conn })
     }
 
-    /// Create tables and set `user_version = 1`.
+    /// Create the schema, or migrate an older one to `SCHEMA_VERSION`.
+    ///
+    /// The UI, the scanner and the watcher each open their own connection at
+    /// startup, so the migration takes the write lock first (`IMMEDIATE`) and
+    /// reads the version again under it: only one connection migrates, and
+    /// the DDL and the new version are committed together or not at all.
     fn init(conn: &Connection) -> Result<(), LibraryError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", "1")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        if Self::schema_version(conn)? >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if Self::schema_version(&tx)? < SCHEMA_VERSION {
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    fn schema_version(conn: &Connection) -> Result<i64, LibraryError> {
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
     /// Register a folder. Returns the folder id (new or existing).
@@ -158,38 +207,38 @@ impl Library {
     ) -> Result<(), LibraryError> {
         let path_str = path.to_string_lossy().into_owned();
         let album_key = format!("{}\u{1f}{}", meta.effective_album_artist(), meta.album);
-        self.conn.execute(
+        // Cached: a scan runs this once per new or changed file.
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO tracks(path, folder_id, mtime_ns, size, title, artist, album, album_artist, album_key, genre, track_no, disc_no, year, duration_ms, sample_rate, bit_depth, channels, bitrate_kbps) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id, mtime_ns=excluded.mtime_ns, size=excluded.size, title=excluded.title, artist=excluded.artist, album=excluded.album, album_artist=excluded.album_artist, album_key=excluded.album_key, genre=excluded.genre, track_no=excluded.track_no, disc_no=excluded.disc_no, year=excluded.year, duration_ms=excluded.duration_ms, sample_rate=excluded.sample_rate, bit_depth=excluded.bit_depth, channels=excluded.channels, bitrate_kbps=excluded.bitrate_kbps",
-            params![
-                &path_str,
-                folder_id,
-                state.mtime_ns,
-                state.size,
-                &meta.title,
-                &meta.artist,
-                &meta.album,
-                &meta.album_artist,
-                &album_key,
-                &meta.genre,
-                meta.track_no.map(|v| v as i64),
-                meta.disc_no.map(|v| v as i64),
-                meta.year.map(|v| v as i64),
-                meta.duration_ms as i64,
-                meta.sample_rate.map(|v| v as i64),
-                meta.bit_depth.map(|v| v as i64),
-                meta.channels.map(|v| v as i64),
-                meta.bitrate_kbps.map(|v| v as i64),
-            ],
         )?;
+        stmt.execute(params![
+            &path_str,
+            folder_id,
+            state.mtime_ns,
+            state.size,
+            &meta.title,
+            &meta.artist,
+            &meta.album,
+            &meta.album_artist,
+            &album_key,
+            &meta.genre,
+            meta.track_no.map(|v| v as i64),
+            meta.disc_no.map(|v| v as i64),
+            meta.year.map(|v| v as i64),
+            meta.duration_ms as i64,
+            meta.sample_rate.map(|v| v as i64),
+            meta.bit_depth.map(|v| v as i64),
+            meta.channels.map(|v| v as i64),
+            meta.bitrate_kbps.map(|v| v as i64),
+        ])?;
         Ok(())
     }
 
     /// Remove a single track by path.
     pub fn remove_track(&self, path: &Path) -> Result<(), LibraryError> {
-        self.conn.execute(
-            "DELETE FROM tracks WHERE path = ?1",
-            params![path.to_string_lossy()],
-        )?;
+        self.conn
+            .prepare_cached("DELETE FROM tracks WHERE path = ?1")?
+            .execute(params![path.to_string_lossy()])?;
         Ok(())
     }
 
@@ -461,5 +510,160 @@ mod tests {
             .unwrap();
         assert_eq!(lib1.track_count().unwrap(), 1);
         assert_eq!(lib2.track_count().unwrap(), 0);
+    }
+
+    /// The version 1 schema exactly as Maplay 0.1.0 created it.
+    const V1_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS tracks(
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, title TEXT NOT NULL,
+    artist TEXT NOT NULL, album TEXT NOT NULL, album_artist TEXT NOT NULL,
+    album_key TEXT NOT NULL, genre TEXT NOT NULL, track_no INTEGER, disc_no INTEGER,
+    year INTEGER, duration_ms INTEGER NOT NULL, sample_rate INTEGER, bit_depth INTEGER,
+    channels INTEGER, bitrate_kbps INTEGER);
+CREATE INDEX IF NOT EXISTS idx_tracks_folder_id ON tracks(folder_id);
+CREATE INDEX IF NOT EXISTS idx_tracks_album_key ON tracks(album_key, disc_no, track_no);
+CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
+CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks(genre);
+"#;
+
+    /// What Maplay 0.1.0 did on every open.
+    fn open_as_v1(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(V1_SCHEMA).unwrap();
+        conn.pragma_update(None, "user_version", "1").unwrap();
+    }
+
+    fn v1_db_with_tracks(dir: &Path, n: usize) -> PathBuf {
+        let db = dir.join("lib.db");
+        open_as_v1(&db);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("INSERT INTO folders(path) VALUES ('/m')", [])
+            .unwrap();
+        for i in 0..n {
+            conn.execute(
+                "INSERT INTO tracks(path, folder_id, mtime_ns, size, title, artist, album, \
+                 album_artist, album_key, genre, duration_ms) \
+                 VALUES (?1, 1, ?2, 10, ?3, 'a', 'b', '', 'a\u{1f}b', 'g', 1000)",
+                params![format!("/m/{i}.flac"), i as i64, format!("t{i}")],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn index_names(lib: &Library) -> Vec<String> {
+        let mut stmt = lib
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    const V2_INDEXES: [&str; 6] = [
+        "idx_tracks_album_key",
+        "idx_tracks_album_summary",
+        "idx_tracks_artist",
+        "idx_tracks_default_order",
+        "idx_tracks_folder_state",
+        "idx_tracks_genre",
+    ];
+
+    #[test]
+    fn test_migrates_v1_database_keeping_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = v1_db_with_tracks(dir.path(), 50);
+
+        let lib = Library::open(&db).unwrap();
+        assert_eq!(Library::schema_version(&lib.conn).unwrap(), 2);
+        assert_eq!(lib.track_count().unwrap(), 50);
+        assert_eq!(index_names(&lib), V2_INDEXES);
+        let states = lib.file_states(1).unwrap();
+        assert_eq!(states.len(), 50);
+        assert_eq!(
+            states[Path::new("/m/7.flac")],
+            FileState {
+                mtime_ns: 7,
+                size: 10
+            }
+        );
+        drop(lib);
+
+        // Opening again changes nothing.
+        let lib = Library::open(&db).unwrap();
+        assert_eq!(Library::schema_version(&lib.conn).unwrap(), 2);
+        assert_eq!(index_names(&lib), V2_INDEXES);
+    }
+
+    #[test]
+    fn test_new_database_is_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("lib.db")).unwrap();
+        assert_eq!(Library::schema_version(&lib.conn).unwrap(), 2);
+        assert_eq!(index_names(&lib), V2_INDEXES);
+        let mem = Library::open_in_memory().unwrap();
+        assert_eq!(index_names(&mem), V2_INDEXES);
+    }
+
+    #[test]
+    fn test_older_maplay_in_between_is_harmless() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = v1_db_with_tracks(dir.path(), 5);
+        drop(Library::open(&db).unwrap());
+        // An older Maplay opens it: recreates its indexes, sets version 1.
+        open_as_v1(&db);
+        let lib = Library::open(&db).unwrap();
+        assert_eq!(Library::schema_version(&lib.conn).unwrap(), 2);
+        assert_eq!(index_names(&lib), V2_INDEXES);
+        assert_eq!(lib.track_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn test_connections_opening_at_once_migrate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = v1_db_with_tracks(dir.path(), 2000);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Library::open(&db).map(|lib| lib.track_count())
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap().unwrap().unwrap(), 2000);
+        }
+        let lib = Library::open(&db).unwrap();
+        assert_eq!(index_names(&lib), V2_INDEXES);
+    }
+
+    #[test]
+    fn test_default_order_uses_index_without_sorting() {
+        let lib = Library::open_in_memory().unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT {} FROM tracks ORDER BY {}",
+            super::super::query::TRACK_COLUMNS,
+            super::super::query::DEFAULT_ORDER
+        );
+        let mut stmt = lib.conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("; ");
+        assert!(plan.contains("idx_tracks_default_order"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 }
