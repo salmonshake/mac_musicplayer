@@ -16,7 +16,7 @@ path = "src/lib.rs"
 objc2-core-audio-types = "0.3.2"
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "ExtendedAudioFile", "AudioFile", "objc2-core-foundation", "objc2-core-audio-types"] }
 objc2-core-foundation = "0.3.2"
-rtrb = "0.4.0"
+rtrb = "0.4.1"
 thiserror = "2.0.21"
 symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2-core-audio-types"] }
