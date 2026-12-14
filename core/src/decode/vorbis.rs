@@ -123,9 +123,10 @@ impl Decoder for VorbisDecoder {
                     if let Some(target) = self.seek_target {
                         let frames = (self.pending.len() / ch) as i64;
                         let start = (pts as f64 / self.ts_per_frame).round() as i64;
-                        let drop = (target - start).clamp(0, frames);
+                        // `start` comes from the file's timestamps: saturate.
+                        let drop = target.saturating_sub(start).clamp(0, frames);
                         self.pending_pos = drop as usize * ch;
-                        if frames > 0 && start + frames > target {
+                        if frames > 0 && start.saturating_add(frames) > target {
                             self.seek_target = None;
                         }
                     }
