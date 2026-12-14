@@ -25,3 +25,22 @@ fn watcher_create_and_drop() {
     let _ = rx.try_recv();
     drop(w);
 }
+
+#[test]
+fn watcher_frees_its_callback_once_on_drop() {
+    use std::sync::Arc;
+    let token = Arc::new(());
+    let held = Arc::clone(&token);
+    let w = match DeviceWatcher::with_callback(move |_| {
+        let _ = &held;
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("DeviceWatcher::with_callback failed (no Core Audio?): {e}");
+            return;
+        }
+    };
+    assert_eq!(Arc::strong_count(&token), 2);
+    drop(w);
+    assert_eq!(Arc::strong_count(&token), 1);
+}

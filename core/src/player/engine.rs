@@ -42,8 +42,9 @@ pub struct PlayerStatus {
     pub repeat: RepeatMode,
     /// Last error message (cleared on next successful operation).
     pub error: Option<String>,
-    /// Item indices of tracks after the current one.
-    pub upcoming: Vec<usize>,
+    /// Item indices of tracks after the current one. Shared, so that taking
+    /// a status snapshot every frame does not copy a long queue.
+    pub upcoming: Arc<[usize]>,
     /// Bit-perfect mode is on (software volume bypassed, device rate follows the track).
     pub bit_perfect: bool,
     /// Bit-perfect mode can work on the current output device (not Bluetooth/AirPlay).
@@ -64,7 +65,7 @@ impl Default for PlayerStatus {
             shuffle: false,
             repeat: RepeatMode::default(),
             error: None,
-            upcoming: Vec::new(),
+            upcoming: Arc::from([]),
             bit_perfect: false,
             bit_perfect_available: false,
             device_rate: None,
@@ -99,6 +100,9 @@ enum Command {
     SetOutputMode { bit_perfect: bool, hog: bool },
     /// Use the output device with this UID (None = system default).
     SetDevice(Option<String>),
+    /// A device was added or removed, or the default output changed
+    /// (sent by the device watcher from the Core Audio notification thread).
+    Device(DeviceEvent),
     /// Shut down the engine thread.
     Quit,
 }
@@ -125,9 +129,10 @@ impl Player {
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(PlayerStatus::default()));
         let st = Arc::clone(&status);
+        let wake = tx.clone();
         let join = std::thread::Builder::new()
             .name("maplay-player".into())
-            .spawn(move || engine_main(rx, st, device_uid))
+            .spawn(move || engine_main(rx, wake, st, device_uid))
             .ok();
         Self { tx, status, join }
     }
@@ -217,14 +222,26 @@ impl Drop for Player {
 }
 
 /// Engine main loop: handle commands and keep the ring buffer fed.
+///
+/// The thread sleeps until a command arrives, or while playing until the
+/// ring needs feeding (`Engine::wait_time`); it does not poll when stopped or
+/// paused. `wake` is a sender for this loop's own channel, which the device
+/// watcher uses to deliver device events as commands. Because of it the
+/// channel never disconnects while the engine runs: `Player::drop` ends the
+/// loop with `Command::Quit`.
 fn engine_main(
     rx: Receiver<Command>,
+    wake: Sender<Command>,
     status: Arc<Mutex<PlayerStatus>>,
     device_uid: Option<String>,
 ) {
-    let mut engine = Engine::new(status, device_uid);
+    let mut engine = Engine::new(status, device_uid, wake);
     loop {
-        match rx.recv_timeout(Duration::from_millis(5)) {
+        let received = match engine.wait_time() {
+            Some(t) => rx.recv_timeout(t),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match received {
             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(cmd) => engine.handle(cmd),
             Err(RecvTimeoutError::Timeout) => {}
@@ -246,6 +263,11 @@ const DECODE_BLOCK_FRAMES: usize = 4096;
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 /// Minimum interval between status position updates.
 const STATUS_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the ring (500 ms) is topped up while playing. Also bounds how
+/// late a gapless track change reaches the status.
+const FEED_INTERVAL: Duration = Duration::from_millis(40);
+/// Shortest sleep while the end of the last track plays out.
+const DRAIN_MIN_WAIT: Duration = Duration::from_millis(2);
 /// "Previous" restarts the current track when past this position.
 const PREV_RESTART_MS: u64 = 3000;
 
@@ -274,7 +296,6 @@ struct Engine {
     status: Arc<Mutex<PlayerStatus>>,
     /// Resolved output device (None = system default). Cleared on unplug.
     device: Option<DeviceId>,
-    events: Option<Receiver<DeviceEvent>>,
     _watcher: Option<DeviceWatcher>,
     queue: Option<Queue>,
     state: PlayState,
@@ -315,7 +336,11 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    fn new(status: Arc<Mutex<PlayerStatus>>, device_uid: Option<String>) -> Self {
+    fn new(
+        status: Arc<Mutex<PlayerStatus>>,
+        device_uid: Option<String>,
+        wake: Sender<Command>,
+    ) -> Self {
         let mut error = None;
         let device = match device_uid {
             Some(uid) => match find_output_device_by_uid(&uid) {
@@ -331,15 +356,15 @@ impl Engine {
             },
             None => None,
         };
-        let (watcher, events) = match DeviceWatcher::new() {
-            Ok((w, rx)) => (Some(w), Some(rx)),
-            Err(_) => (None, None),
-        };
+        // Runs on the Core Audio notification thread: only a non-blocking send.
+        let watcher = DeviceWatcher::with_callback(move |ev| {
+            let _ = wake.send(Command::Device(ev));
+        })
+        .ok();
         let volume = status.lock().map(|s| s.volume).unwrap_or(1.0);
         let engine = Self {
             status,
             device,
-            events,
             _watcher: watcher,
             queue: None,
             state: PlayState::Stopped,
@@ -434,6 +459,7 @@ impl Engine {
             }
             Command::SetOutputMode { bit_perfect, hog } => self.set_output_mode(bit_perfect, hog),
             Command::SetDevice(uid) => self.set_device(uid),
+            Command::Device(ev) => self.device_event(ev),
             Command::SetShuffle(on) => {
                 if let Some(q) = self.queue.as_mut() {
                     q.set_shuffle(on);
@@ -772,8 +798,24 @@ impl Engine {
 
     // ---- pumping ----------------------------------------------------------
 
+    /// How long the engine thread may sleep before the next `pump`, or
+    /// `None` to sleep until a command arrives. Called right after a pump,
+    /// so when paused the ring is already full and nothing changes until
+    /// the user resumes.
+    fn wait_time(&self) -> Option<Duration> {
+        if self.state != PlayState::Playing {
+            return None;
+        }
+        let o = self.out.as_ref().filter(|o| o.running)?;
+        let feeding = self.decoder.is_some()
+            || self.pending_pos < self.pending.len()
+            || self.segments.len() > 1;
+        let queued = o.capacity.saturating_sub(o.producer.slots());
+        let frames_per_sec = o.info.sample_rate * f64::from(o.info.channels.max(1));
+        Some(playing_wait(feeding, queued as f64 / frames_per_sec))
+    }
+
     fn pump(&mut self) {
-        self.check_devices();
         self.advance_segments();
         if self.out.is_none() {
             return;
@@ -916,24 +958,16 @@ impl Engine {
 
     // ---- devices ----------------------------------------------------------
 
-    fn check_devices(&mut self) {
-        let Some(rx) = &self.events else {
+    fn device_event(&mut self, ev: DeviceEvent) {
+        if ev != DeviceEvent::DevicesChanged {
             return;
-        };
-        let mut changed = false;
-        while let Ok(ev) = rx.try_recv() {
-            if ev == DeviceEvent::DevicesChanged {
-                changed = true;
-            }
         }
-        if changed {
-            // The default output may now be a Bluetooth device, or no longer one.
-            self.publish_output_mode();
-        }
+        // The default output may now be a Bluetooth device, or no longer one.
+        self.publish_output_mode();
         let Some(id) = self.device else {
             return;
         };
-        if !changed || device::is_alive(id) {
+        if device::is_alive(id) {
             return;
         }
         // The selected device disappeared: fall back to the default output
@@ -1005,7 +1039,7 @@ impl Engine {
             s.current_item = current.as_ref().map(|c| c.0);
             s.path = current.map(|c| c.1);
             s.position_ms = pos;
-            s.upcoming = upcoming;
+            s.upcoming = Arc::from(upcoming);
         });
         self.last_status = Instant::now();
     }
@@ -1014,6 +1048,16 @@ impl Engine {
         self.pending.clear();
         self.pending_pos = 0;
     }
+}
+
+/// Sleep while playing: the feed interval while there is audio to write,
+/// else (the last track's end is in the ring) until the ring should have
+/// played out, so the next output opens without a long gap.
+fn playing_wait(feeding: bool, queued_secs: f64) -> Duration {
+    if feeding || !queued_secs.is_finite() {
+        return FEED_INTERVAL;
+    }
+    Duration::from_secs_f64(queued_secs.max(0.0)).clamp(DRAIN_MIN_WAIT, FEED_INTERVAL)
 }
 
 /// Shuffle seed from the clock (determinism is only needed in tests).
@@ -1030,6 +1074,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{PlayState, Player};
+    use std::sync::Arc;
 
     /// Helper: create a minimal queue of paths for testing.
     fn make_paths(n: usize) -> Vec<PathBuf> {
@@ -1087,6 +1132,43 @@ mod tests {
             "Player::drop took {:?}, expected < 2s",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_playing_wait() {
+        let ms = |d: Duration| d.as_millis();
+        // Writing audio: the feed interval, whatever is queued.
+        assert_eq!(ms(super::playing_wait(true, 0.5)), 40);
+        assert_eq!(ms(super::playing_wait(true, 0.0)), 40);
+        // Draining the last track: until it has played out, within bounds.
+        assert_eq!(ms(super::playing_wait(false, 0.2)), 40);
+        assert_eq!(ms(super::playing_wait(false, 0.015)), 15);
+        assert_eq!(ms(super::playing_wait(false, 0.0005)), 2);
+        assert_eq!(ms(super::playing_wait(false, -1.0)), 2);
+        assert_eq!(ms(super::playing_wait(false, f64::NAN)), 40);
+        assert_eq!(ms(super::playing_wait(false, f64::INFINITY)), 40);
+    }
+
+    #[test]
+    fn test_idle_player_drops_quickly() {
+        // The engine thread blocks without a timeout when stopped; Quit must
+        // still end it at once.
+        let player = Player::new(None);
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        drop(player);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_status_shares_the_upcoming_list() {
+        let player = Player::new(None);
+        let (a, b) = (player.status(), player.status());
+        assert!(Arc::ptr_eq(&a.upcoming, &b.upcoming));
     }
 
     // ---- playback tests (real output device, volume 0) --------------------
