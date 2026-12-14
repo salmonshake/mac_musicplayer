@@ -19,5 +19,5 @@ eframe = "0.38.0"
 # egui 0.38 made optional (without them the transport icons render as colour emoji).
 egui = { version = "0.38.0", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui_extras = "0.38.0"
-rfd = "0.17.2"
-souvlaki = "0.8.3"
+rfd = "0.18.0"
+souvlaki = "0.9.3"

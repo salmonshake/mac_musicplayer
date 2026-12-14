@@ -60,11 +60,9 @@ pub fn media_action(
         MediaControlEvent::Seek(dir) => seek(dir, SEEK_STEP_MS),
         MediaControlEvent::SeekBy(dir, d) => seek(dir, d.as_millis() as u64),
         MediaControlEvent::SetPosition(p) => M::SeekTo(clamp(p.0.as_millis() as u64)),
-        // These events are handled by souvlaki internally or not mapped.
-        MediaControlEvent::SetVolume(_)
-        | MediaControlEvent::OpenUri(_)
-        | MediaControlEvent::Raise
-        | MediaControlEvent::Quit => return None,
+        // Volume, URIs, raise/quit and any events added in later souvlaki
+        // versions (the enum is non-exhaustive) are not mapped.
+        _ => return None,
     })
 }
 
