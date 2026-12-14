@@ -13,7 +13,7 @@ use objc2_core_audio::{
     kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
-use objc2_core_audio_types::{AudioBufferList, AudioValueRange};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioValueRange};
 use objc2_core_foundation::{CFRetained, CFString};
 use std::time::{Duration, Instant};
 
@@ -189,13 +189,21 @@ fn output_channels(id: AudioObjectID) -> Result<u32> {
             "AudioObjectGetPropertyData (stream_config)",
         )?;
     }
+    // `size` now holds the bytes actually written (never more than we
+    // allocated). Trust the driver's buffer count only as far as those bytes
+    // go: the configuration can change between the two calls.
+    let written = (size as usize).min(storage.len() * size_of::<u64>());
+    let header = std::mem::offset_of!(AudioBufferList, mBuffers);
+    if written < header {
+        return Ok(0);
+    }
+    let fit = (written - header) / size_of::<AudioBuffer>();
     let abl = storage.as_ptr() as *const AudioBufferList;
-    // SAFETY: `storage` holds `size` bytes starting with a valid AudioBufferList
-    // whose mNumberBuffers field gives the number of buffers.
-    let n = unsafe { (*abl).mNumberBuffers as usize };
-    // SAFETY: `storage` holds at least `size` bytes; the first `size` bytes
-    // contain an AudioBufferList with `mNumberBuffers` entries, each
-    // being an AudioBuffer (12 bytes). The slice is valid for `n` items.
+    // SAFETY: `written >= header`, so the mNumberBuffers field lies within
+    // the initialised part of `storage` (8-byte aligned, Vec<u64>).
+    let n = unsafe { (*abl).mNumberBuffers as usize }.min(fit);
+    // SAFETY: `n <= fit`, so `n` AudioBuffers starting at mBuffers lie within
+    // the `written` bytes of `storage`; AudioBuffer is plain data.
     let bufs = unsafe { std::slice::from_raw_parts((*abl).mBuffers.as_ptr(), n) };
     Ok(bufs.iter().map(|b| b.mNumberChannels).sum())
 }
