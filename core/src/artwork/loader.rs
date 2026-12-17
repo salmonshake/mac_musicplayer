@@ -2,6 +2,7 @@
 
 use super::cache::ArtworkCache;
 use super::thumb::{Thumb, decode_rgba};
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -25,9 +26,16 @@ impl ArtworkLoader {
             .name("artwork".into())
             .spawn(move || {
                 for (key, path) in req_rx {
-                    let thumb = cache
-                        .get_or_create(&key, &path)
-                        .and_then(|b| decode_rgba(&b));
+                    // The picture comes from a music file or folder: a panic
+                    // in the tag or image decoder costs this album its
+                    // artwork, not the loader thread (and every later album).
+                    let thumb = catch_unwind(|| {
+                        cache
+                            .get_or_create(&key, &path)
+                            .and_then(|b| decode_rgba(&b))
+                    })
+                    .ok()
+                    .flatten();
                     if res_tx.send((key, thumb)).is_err() {
                         break;
                     }

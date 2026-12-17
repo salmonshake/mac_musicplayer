@@ -1,6 +1,7 @@
 //! Folder scanning with incremental diff detection.
 
 use std::fs;
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::UNIX_EPOCH;
@@ -188,11 +189,17 @@ fn write_batch(
 }
 
 /// Tags of every file in *batch*, in order, read on up to `MAX_READERS`
-/// threads. `None` for the files of a thread that panicked, so a bug in a
-/// tag parser costs those files (counted as errors) but not the scan.
+/// threads. `None` for a file on which the tag parser panicked (and for the
+/// files of a thread that ended some other way), so a bug in the parser,
+/// met on a malformed or crafted file, costs that file (counted as an
+/// error) but not the scan. This holds on the calling thread too: a batch
+/// of one file is read there, and a panic must not end the scan.
 fn read_all(batch: &[Pending]) -> Vec<Option<Result<TrackMeta, LibraryError>>> {
     let read = |chunk: &[Pending]| -> Vec<Option<Result<TrackMeta, LibraryError>>> {
-        chunk.iter().map(|p| Some(read_meta(&p.path))).collect()
+        chunk
+            .iter()
+            .map(|p| catch_unwind(|| read_meta(&p.path)).ok())
+            .collect()
     };
     let readers = thread::available_parallelism()
         .map_or(1, |n| n.get())

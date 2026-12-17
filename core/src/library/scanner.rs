@@ -4,6 +4,7 @@
 //! iterates every registered folder, runs `scan_folder`, and streams
 //! progress through an `mpsc` channel.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
@@ -44,10 +45,22 @@ impl ScanHandle {
         let spawned = thread::Builder::new()
             .name("maplay-scan".into())
             .spawn(move || {
-                run(db_path, |ev| {
+                let send = |ev: ScanEvent| {
                     let _ = tx.send(ev);
                     on_event();
-                })
+                };
+                // The UI shows "Scanning…" until `AllDone`: a panic must
+                // still end the scan with one (tag parsing is guarded per
+                // file in `scan_folder`; this covers the rest). `send` only
+                // borrows, so it is `Copy` and still usable afterwards.
+                let finished = catch_unwind(AssertUnwindSafe(|| run(db_path.clone(), send)));
+                if finished.is_err() {
+                    send(ScanEvent::Failed {
+                        folder: db_path,
+                        error: "the scan stopped unexpectedly".into(),
+                    });
+                    send(ScanEvent::AllDone);
+                }
             });
         let join = match spawned {
             Ok(j) => Some(j),
