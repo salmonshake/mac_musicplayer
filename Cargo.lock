@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "maplay-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "maplay-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "lofty",

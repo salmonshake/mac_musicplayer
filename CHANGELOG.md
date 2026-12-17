@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-17
 
 - Faster with large libraries: the full track list of 30,000 tracks loads in
   about 13 ms instead of 32 ms, albums in 3.5 ms instead of 7 ms, and the first
