@@ -22,6 +22,33 @@ pub struct StreamInfo {
     pub channels: u32,
 }
 
+/// Bytes in one sample of the 32-bit float format.
+const SAMPLE_BYTES: u32 = 4;
+
+/// 32-bit float interleaved PCM for `info`: the decoder's client format and
+/// the output unit's input format.
+///
+/// The channel count comes from the file, so the frame size is computed with
+/// a checked multiply; a count no real file has is refused here.
+pub(crate) fn f32_interleaved_format(info: &StreamInfo) -> Result<AudioStreamBasicDescription> {
+    let bytes_per_frame = info
+        .channels
+        .checked_mul(SAMPLE_BYTES)
+        .filter(|&b| b > 0)
+        .ok_or_else(|| CoreAudioError::Unsupported(format!("{} channels", info.channels)))?;
+    Ok(AudioStreamBasicDescription {
+        mSampleRate: info.sample_rate,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
+        mBytesPerPacket: bytes_per_frame,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: bytes_per_frame,
+        mChannelsPerFrame: info.channels,
+        mBitsPerChannel: SAMPLE_BYTES * 8,
+        mReserved: 0,
+    })
+}
+
 /// A safe wrapper around `ExtAudioFileRef`.
 #[derive(Debug)]
 pub struct ExtAudioFile {
@@ -93,7 +120,8 @@ impl ExtAudioFile {
             }
         }
 
-        let n = list_size as usize / std::mem::size_of::<AudioFormatListItem>();
+        let item_size = std::mem::size_of::<AudioFormatListItem>();
+        let n = list_size as usize / item_size;
         if n == 0 {
             return None;
         }
@@ -102,9 +130,12 @@ impl ExtAudioFile {
         let mut items: Vec<AudioFormatListItem> =
             (0..n).map(|_| unsafe { std::mem::zeroed() }).collect();
 
-        let mut io_size = list_size;
+        // Offer exactly the bytes allocated: `list_size` need not be a whole
+        // number of items, and the remainder would lie past the end of `items`.
+        let mut io_size = u32::try_from(n * item_size).ok()?;
         let ptr = NonNull::new(items.as_mut_ptr().cast::<c_void>())?;
-        // SAFETY: `items` holds `n` AudioFormatListItem slots, i.e. `io_size` bytes.
+        // SAFETY: `items` holds `n` AudioFormatListItem slots, i.e. `io_size`
+        // bytes, and Core Audio writes no more than `io_size`.
         let status = unsafe {
             AudioFileGetProperty(
                 af,
@@ -116,6 +147,8 @@ impl ExtAudioFile {
         if check(status, "AudioFileGetProperty (FormatList)").is_err() {
             return None;
         }
+        // Only the items Core Audio actually filled in.
+        items.truncate(io_size as usize / item_size);
 
         items.first().map(|it| it.mASBD)
     }
@@ -187,17 +220,7 @@ impl ExtAudioFile {
 
     /// Sets the client data format to 32-bit interleaved float.
     pub fn set_client_f32_interleaved(&mut self, info: &StreamInfo) -> Result<()> {
-        // SAFETY: AudioStreamBasicDescription is a plain C struct; all-zero is a valid value.
-        let mut asb: AudioStreamBasicDescription = unsafe { std::mem::zeroed() };
-        asb.mSampleRate = info.sample_rate;
-        asb.mFormatID = kAudioFormatLinearPCM;
-        asb.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
-        asb.mBitsPerChannel = 32;
-        asb.mChannelsPerFrame = info.channels;
-        asb.mBytesPerFrame = 4 * info.channels;
-        asb.mFramesPerPacket = 1;
-        asb.mBytesPerPacket = 4 * info.channels;
-
+        let mut asb = f32_interleaved_format(info)?;
         let size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
         unsafe {
             // SAFETY: We use the correct property ID and buffer size.
@@ -222,23 +245,32 @@ impl ExtAudioFile {
         }
 
         let ch = self.client_channels;
-        let frames_to_read = (buf.len() as u32) / ch;
-        if frames_to_read == 0 {
+        // `set_client_f32_interleaved` already refused a frame size over u32.
+        let frame_bytes = ch
+            .checked_mul(SAMPLE_BYTES)
+            .ok_or_else(|| CoreAudioError::Unsupported(format!("{ch} channels")))?
+            as usize;
+        // Whole frames that fit both `buf` and a u32 byte count.
+        let frames = (buf.len() / ch as usize).min(u32::MAX as usize / frame_bytes);
+        if frames == 0 {
             return Ok(0);
         }
+        // Both fit a u32: `frames * frame_bytes <= u32::MAX`.
+        let mut frames_read = frames as u32;
+        let byte_size = (frames * frame_bytes) as u32;
 
-        let mut frames_read = frames_to_read;
         let mut abl = AudioBufferList {
             mNumberBuffers: 1,
             mBuffers: [AudioBuffer {
                 mNumberChannels: ch,
-                mDataByteSize: frames_to_read * ch * 4,
+                mDataByteSize: byte_size,
                 mData: buf.as_mut_ptr().cast(),
             }],
         };
 
         unsafe {
-            // SAFETY: We ensure the buffer is large enough for the requested frames.
+            // SAFETY: `byte_size` bytes (`frames * ch` samples) lie within
+            // `buf`, which outlives the call; Core Audio writes no more.
             check(
                 ExtAudioFileRead(
                     self.raw,
@@ -276,3 +308,35 @@ impl Drop for ExtAudioFile {
 // type is not `Sync` (it holds a raw pointer), so two threads never use the
 // same file at once.
 unsafe impl Send for ExtAudioFile {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(channels: u32) -> StreamInfo {
+        StreamInfo {
+            sample_rate: 44_100.0,
+            channels,
+        }
+    }
+
+    #[test]
+    fn f32_format_sizes_follow_channels() {
+        let f = f32_interleaved_format(&info(2)).unwrap();
+        assert_eq!(f.mBytesPerFrame, 8);
+        assert_eq!(f.mBytesPerPacket, 8);
+        assert_eq!(f.mFramesPerPacket, 1);
+        assert_eq!(f.mBitsPerChannel, 32);
+        assert_eq!(f.mChannelsPerFrame, 2);
+        assert_eq!(f.mSampleRate, 44_100.0);
+        assert_eq!(f.mFormatID, kAudioFormatLinearPCM);
+    }
+
+    #[test]
+    fn f32_format_refuses_channel_counts_that_overflow() {
+        assert!(f32_interleaved_format(&info(0)).is_err());
+        assert!(f32_interleaved_format(&info(u32::MAX / 4 + 1)).is_err());
+        assert!(f32_interleaved_format(&info(u32::MAX)).is_err());
+        assert!(f32_interleaved_format(&info(u32::MAX / 4)).is_ok());
+    }
+}

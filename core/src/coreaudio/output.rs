@@ -1,6 +1,6 @@
 use crate::coreaudio::device::DeviceId;
 use crate::coreaudio::error::{CoreAudioError, Result, check};
-use crate::coreaudio::ext_audio_file::StreamInfo;
+use crate::coreaudio::ext_audio_file::{StreamInfo, f32_interleaved_format};
 use objc2_audio_toolbox::{
     AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
     AudioComponentInstanceDispose, AudioComponentInstanceNew, AudioOutputUnitStart,
@@ -10,10 +10,7 @@ use objc2_audio_toolbox::{
     kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global, kAudioUnitScope_Input,
     kAudioUnitSubType_DefaultOutput, kAudioUnitSubType_HALOutput, kAudioUnitType_Output,
 };
-use objc2_core_audio_types::{
-    AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
-    kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
-};
+use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
 use rtrb::Consumer;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -202,16 +199,7 @@ impl OutputUnit {
 }
 
 fn configure(unit: AudioUnit, info: &StreamInfo, state: *mut RenderState) -> Result<()> {
-    // SAFETY: zeroing a plain-old-data struct is safe.
-    let mut asbd: AudioStreamBasicDescription = unsafe { std::mem::zeroed() };
-    asbd.mSampleRate = info.sample_rate;
-    asbd.mFormatID = kAudioFormatLinearPCM;
-    asbd.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
-    asbd.mBitsPerChannel = 32;
-    asbd.mChannelsPerFrame = info.channels;
-    asbd.mBytesPerFrame = 4 * info.channels;
-    asbd.mFramesPerPacket = 1;
-    asbd.mBytesPerPacket = 4 * info.channels;
+    let asbd = f32_interleaved_format(info)?;
 
     // SAFETY: asbd is a valid stack variable.
     unsafe {
