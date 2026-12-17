@@ -106,9 +106,11 @@ pub fn show_album(ui: &mut egui::Ui, state: &mut AppState, _key: &str) {
         ui.add_space(20.0);
         ui.vertical(|ui| {
             ui.add_space(36.0);
-            ui.label(or_unknown(&album, "Unknown Album").size(26.0));
+            // One line each: a long name is cut with "…" (full text on hover)
+            // instead of wrapping over the track list.
+            ui.add(egui::Label::new(or_unknown(&album, "Unknown Album").size(26.0)).truncate());
             ui.add_space(4.0);
-            ui.label(or_unknown(&artist, "Unknown Artist").size(16.0));
+            ui.add(egui::Label::new(or_unknown(&artist, "Unknown Artist").size(16.0)).truncate());
             ui.add_space(4.0);
             ui.label(egui::RichText::new(parts.join(" • ")).weak());
         });

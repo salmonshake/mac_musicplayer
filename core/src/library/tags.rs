@@ -36,6 +36,21 @@ impl TrackMeta {
     }
 }
 
+/// Longest tag value kept, in characters. Real titles and names are far
+/// shorter; a crafted file can hold megabytes in a single field, which would
+/// then sit in the database and be laid out by the UI on every frame.
+const MAX_TAG_CHARS: usize = 1024;
+
+/// A tag value as stored in the library: at most `MAX_TAG_CHARS` characters,
+/// with control characters (line breaks, tabs, NUL ...) replaced by spaces so
+/// that a value always shows on one line. Other characters are kept as they are.
+fn clean_tag(s: &str) -> String {
+    s.chars()
+        .take(MAX_TAG_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Read metadata from an audio file.
 ///
 /// If the file cannot be parsed, returns `Err(LibraryError::Tag(..))`.
@@ -66,14 +81,14 @@ pub fn read_meta(path: &Path) -> Result<TrackMeta, LibraryError> {
     };
 
     if let Some(t) = tag {
-        meta.title = t.title().map(|s| s.to_string()).unwrap_or_default();
-        meta.artist = t.artist().map(|s| s.to_string()).unwrap_or_default();
-        meta.album = t.album().map(|s| s.to_string()).unwrap_or_default();
-        meta.genre = t.genre().map(|s| s.to_string()).unwrap_or_default();
+        meta.title = t.title().map(|s| clean_tag(&s)).unwrap_or_default();
+        meta.artist = t.artist().map(|s| clean_tag(&s)).unwrap_or_default();
+        meta.album = t.album().map(|s| clean_tag(&s)).unwrap_or_default();
+        meta.genre = t.genre().map(|s| clean_tag(&s)).unwrap_or_default();
         meta.album_artist = t
             .get_string(ItemKey::AlbumArtist)
-            .unwrap_or_default()
-            .to_string();
+            .map(clean_tag)
+            .unwrap_or_default();
         meta.track_no = t.track();
         meta.disc_no = t.disk();
         meta.year = t.date().map(|d| u32::from(d.year));
@@ -83,9 +98,39 @@ pub fn read_meta(path: &Path) -> Result<TrackMeta, LibraryError> {
     if meta.title.trim().is_empty() {
         meta.title = path
             .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| clean_tag(&s.to_string_lossy()))
             .unwrap_or_default();
     }
 
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_tag_keeps_ordinary_text() {
+        assert_eq!(clean_tag("Song"), "Song");
+        assert_eq!(clean_tag(""), "");
+        assert_eq!(clean_tag(" keep spaces "), " keep spaces ");
+        assert_eq!(clean_tag("夜明けの街"), "夜明けの街");
+    }
+
+    #[test]
+    fn clean_tag_replaces_control_characters() {
+        assert_eq!(clean_tag("a\nb\tc\0d\re"), "a b c d e");
+        assert_eq!(clean_tag("\u{7f}x\u{85}"), " x ");
+    }
+
+    #[test]
+    fn clean_tag_caps_length_in_characters() {
+        let exact = "x".repeat(MAX_TAG_CHARS);
+        assert_eq!(clean_tag(&exact), exact);
+
+        let long = "あ".repeat(MAX_TAG_CHARS * 3);
+        let cleaned = clean_tag(&long);
+        assert_eq!(cleaned.chars().count(), MAX_TAG_CHARS);
+        assert!(cleaned.chars().all(|c| c == 'あ'));
+    }
 }
