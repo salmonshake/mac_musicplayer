@@ -19,6 +19,13 @@
   pictures are decoded with size and memory limits, the audio device's stream
   configuration is read within the bytes the driver returned, and a device
   UID can no longer add lines to settings.txt.
+- Hardening, continued: tag values are kept to 1,024 characters on one line
+  (the album header no longer wraps a huge name over the track list); a
+  crash inside a decoder, the tag reader or the artwork loader now costs
+  only that file instead of stopping playback, the scan (which stayed on
+  "Scanning…") or the artwork; Core Audio is never offered more bytes than
+  were allocated, and a channel count from a file can no longer overflow
+  the frame size.
 
 ## 0.1.0 — 2026-12-15
 
